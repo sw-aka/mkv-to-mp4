@@ -68,7 +68,14 @@ folder. To uninstall, drag the app to the Trash.
 
 ## Verify your download (optional)
 
-Each release has a `.sha256` file. Put it next to the ZIP and run `shasum -a 256 -c MKV-to-MP4-*.zip.sha256` in Terminal.
+Safari normally unpacks the ZIP and does not keep it. To keep it, first turn off **Safari > Settings > General > Open “safe” files
+after downloading**. Then download the ZIP and its `.sha256` file from the release page, and run this in Terminal before you open the ZIP:
+
+```sh
+cd ~/Downloads && shasum -a 256 -c MKV-to-MP4-*.zip.sha256
+```
+
+It must say `OK`.
 
 ## Build it yourself
 
