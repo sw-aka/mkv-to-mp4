@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Vision
 
@@ -57,6 +58,60 @@ enum ConversionStage {
     case finishing
 }
 
+/// Tells real gaps in the sound from wrong times, packet by packet, by counting along with FFmpeg.
+///
+/// FFmpeg can fill gaps with silence. But where the times stand still or jumped ahead before, it then drops good sound
+/// until they fit again, and it holds the silence in memory. So gaps are only filled if nothing speaks against it.
+struct SoundTimes {
+    private static let longestGap = 120.0
+    /// FFmpeg starts to drop sound, or to fill, at 0.1 seconds. Healthy films stay close to 0.
+    private static let allowedOverlap = 0.08
+    private static let smallestGap = 0.1
+    /// For packets that do not say how long they are.
+    private let usualLength: Double?
+    private var firstLength: Double?
+    /// Where the sound so far ends.
+    private var end: Double?
+    private var last: (time: Double, length: Double?)?
+    private var gaps = 0.0
+    private var isWrong = false
+    private var packets = 0
+    private var longSteps = 0
+    /// Packets without a time, or without a length that can be trusted. Healthy films can have one at each end.
+    /// With more, the sound cannot be counted.
+    private var unknown = 0
+
+    /// TrueHD never says how long its packets are. They hold 1/1200 of a second, or a little more.
+    init(codec: String) { usualLength = ["truehd", "mlp"].contains(codec) ? 1 / 1200 : nil }
+
+    private var isCounted: Bool { unknown <= 2 }
+    var hasGapsToFill: Bool { isCounted && !isWrong && gaps > Self.smallestGap }
+    /// The sound is kept as it is, and may not fit the picture.
+    var areBroken: Bool { isWrong || !isCounted && longSteps > 0 && longSteps * 2 < packets }
+
+    mutating func add(_ time: Double?, length: Double?) {
+        packets += 1
+        let length = length ?? usualLength
+        if firstLength == nil { firstLength = length }
+        // A film that was an MP4 before has the time to the next packet here instead of a length. Such lengths vary.
+        let isUsual = length.map { abs($0 - (firstLength ?? $0)) < 0.0015 } ?? false
+        if time == nil || !isUsual { unknown += 1 }
+        if let time {
+            let position = end ?? time
+            if time < position - Self.allowedOverlap || time > position + Self.longestGap { isWrong = true }
+            if let last {
+                // Times are rounded to thousandths. That is no gap.
+                if let length = last.length, time - last.time - length > 0.005 { gaps += time - last.time - length }
+                if time - last.time > 0.9 { longSteps += 1 }
+            }
+            end = max(position, time)
+            last = (time, length)
+        }
+        // Slightly less than the full length, so that a clock that runs a little wrong does not add up over a whole film.
+        if let end, let length { self.end = end + length * 0.98 }
+    }
+}
+
 /// Converts one file. `run` blocks, so call it away from the main thread.
 ///
 /// The original is only ever read. The MP4 is written to a temporary folder on the same disk and moved to its
@@ -82,14 +137,15 @@ struct Converter {
         let workFolder = try Self.makeWorkFolder(for: request.output)
         defer { try? FileManager.default.removeItem(at: workFolder) }
 
+        let sound = plan.copiesAudio.contains(false) ? try readSoundTimes(of: media, in: request.input) : [:]
         let reader = TextReader()
-        let subtitles = try prepareSubtitles(for: request, plan: plan, duration: media.duration, folder: workFolder, reader: reader)
+        let (subtitles, readingErrors) = try prepareSubtitles(for: request, plan: plan, duration: media.duration, folder: workFolder, reader: reader)
         let readCount = subtitles.filter(\.stream.isPGS).count
 
         onStage(.converting(plan.copiesVideo ? (plan.copiesAudio.contains(false) ? "Converting the sound" : "Copying the film") : "Converting the picture"))
         let unfinished = workFolder.appendingPathComponent("output.mp4")
         let result = try ffmpeg.run(
-            Self.arguments(input: request.input, output: unfinished, plan: plan, media: media, subtitles: subtitles),
+            Self.arguments(input: request.input, output: unfinished, plan: plan, media: media, subtitles: subtitles, sound: sound),
             cancellation: cancellation,
             onLine: { line in
                 if let progress = Self.progress(in: line, duration: media.duration) { onProgress(progress) }
@@ -99,9 +155,16 @@ struct Converter {
         guard result.status == 0 else { throw Self.failure(result.errors) }
 
         onStage(.finishing)
-        let damage = try check(unfinished, against: media, subtitleCount: subtitles.count, errors: result.errors)
+        let hasBrokenSound = zip(media.audio, plan.copiesAudio).contains { !$1 && sound[$0.index]?.areBroken == true }
+        var damage = try check(
+            unfinished, against: media, copiedVideo: plan.copiesVideo, hasBrokenSound: hasBrokenSound, subtitleCount: subtitles.count,
+            errors: [readingErrors, result.errors].filter { !$0.isEmpty }.joined(separator: "\n")
+        )
         guard !cancellation.isCancelled else { throw ConverterError.cancelled }
-        let output = try Self.move(unfinished, for: request)
+        let output = try Self.move(unfinished, for: request, mayReplace: damage == nil)
+        if let found = damage, request.replaceable != nil, output != request.output {
+            damage = Damage(text: "\(found.text) The older “\(request.output.lastPathComponent)” was kept.", details: found.details)
+        }
 
         let included = Set(subtitles.map(\.stream.index))
         return ConversionSummary(
@@ -124,13 +187,13 @@ struct Converter {
 
     private func prepareSubtitles(
         for request: ConversionRequest, plan: ConversionPlan, duration: Double, folder: URL, reader: TextReader
-    ) throws -> [Subtitle] {
+    ) throws -> (subtitles: [Subtitle], errors: String) {
         let text = plan.textSubtitles, pictures = plan.pictureSubtitles
-        guard !text.isEmpty || !pictures.isEmpty else { return [] }
+        guard !text.isEmpty || !pictures.isEmpty else { return ([], "") }
 
         onStage(.readingSubtitles)
         let part = pictures.isEmpty ? 1 : 0.1
-        let files = try TextSubtitles.extract(
+        let (files, errors) = try TextSubtitles.extract(
             text + pictures, from: request.input, using: ffmpeg, duration: duration, folder: folder,
             progress: { onProgress($0 * part) }, cancellation: cancellation
         )
@@ -138,13 +201,14 @@ struct Converter {
             streams: pictures, files: files, folder: folder, reader: reader,
             progress: { onProgress(part + $0 * (1 - part)) }, cancellation: cancellation
         )
-        return try text.compactMap { stream in
+        let prepared: [Subtitle] = try text.compactMap { stream in
             guard let file = files[stream.index] else { return Subtitle(stream: stream, file: nil) }
             let result = try TextSubtitles.separateOverlaps(in: file, isCancelled: { cancellation.isCancelled })
             // A track of nothing but drawn shapes.
             if result.cues?.isEmpty == true { return nil }
             return Subtitle(stream: stream, file: result.cues == nil ? nil : file, leftOutLines: result.leftOutLines)
         } + pictures.compactMap { stream in read[stream.index].map { Subtitle(stream: stream, file: $0) } }
+        return (prepared, errors)
     }
 
     // MARK: Before converting
@@ -203,7 +267,7 @@ struct Converter {
     // MARK: Converting
 
     static func arguments(
-        input: URL, output: URL, plan: ConversionPlan, media: MediaInfo, subtitles: [Subtitle]
+        input: URL, output: URL, plan: ConversionPlan, media: MediaInfo, subtitles: [Subtitle], sound: [Int: SoundTimes]
     ) -> [String] {
         var arguments = ["-hide_banner", "-nostdin", "-loglevel", "level+error", "-progress", "pipe:1", "-nostats"]
         arguments += MediaInfo.inputOptions(format: "matroska") + ["-i", MediaInfo.argument(for: input)]
@@ -211,7 +275,8 @@ struct Converter {
             arguments += MediaInfo.inputOptions(format: "srt") + ["-i", MediaInfo.argument(for: file)]
         }
 
-        arguments += ["-map_metadata", "0", "-map_chapters", "0", "-map", "0:\(media.video.index)"]
+        // Phones and cameras note where a video was filmed. Someone who shares the MP4 may not know that, so it is left out.
+        arguments += ["-map_metadata", "0", "-metadata", "location=", "-map_chapters", "0", "-map", "0:\(media.video.index)"]
         media.audio.forEach { arguments += ["-map", "0:\($0.index)"] }
         var fileNumber = 0
         for subtitle in subtitles {
@@ -254,6 +319,8 @@ struct Converter {
                 arguments += ["-c:a:\(index)", "copy"]
             } else {
                 arguments += ["-c:a:\(index)", "aac"]
+                // Gaps are filled with silence. Apple's players skip them, and all later sound would come too early.
+                if sound[audio.index]?.hasGapsToFill == true { arguments += ["-filter:a:\(index)", "aresample=async=1"] }
                 if audio.channels > 2 {
                     // Surround sound becomes 5.1, which every AAC player understands.
                     arguments += ["-b:a:\(index)", "384k", "-ac:a:\(index)", "6"]
@@ -264,7 +331,12 @@ struct Converter {
             if let title = audio.title { arguments += names(title, stream: "a:\(index)") }
         }
 
-        if !subtitles.isEmpty { arguments += ["-c:s", "mov_text"] }
+        if !subtitles.isEmpty {
+            // FFmpeg normally counts subtitles in millionths of a second. A gap of over 35 minutes does not fit then, and
+            // every later line moves to the wrong time. This clock allows 6 hours. It must not be slower than that of the
+            // sound, or FFmpeg moves lines that touch.
+            arguments += ["-c:s", "mov_text", "-time_base:s", "1/96000"]
+        }
         let defaultSubtitle = subtitles.firstIndex { $0.stream.flags.contains("default") }
         for (index, subtitle) in subtitles.map(\.stream).enumerated() {
             let flags = subtitle.flags.filter { $0 != "default" || index == defaultSubtitle }
@@ -299,7 +371,9 @@ struct Converter {
     // MARK: After converting
 
     /// FFmpeg also reports success for a file that ends halfway, so the result is compared with the original.
-    private func check(_ output: URL, against media: MediaInfo, subtitleCount: Int, errors: String) throws -> Damage? {
+    private func check(
+        _ output: URL, against media: MediaInfo, copiedVideo: Bool, hasBrokenSound: Bool, subtitleCount: Int, errors: String
+    ) throws -> Damage? {
         let details = String(errors.suffix(2_500))
         let result: MediaInfo
         do {
@@ -326,7 +400,71 @@ struct Converter {
                 details: details
             )
         }
+        if hasBrokenSound {
+            return Damage(
+                text: "The times of the sound are damaged or have a very long gap. The sound may not fit the picture everywhere.",
+                details: details
+            )
+        }
+        // Gaps in sound that was copied. Exactly half of the length means that the sound is of another kind than it says.
+        if result.audio.contains(where: { $0.gaps > 0.3 && abs($0.gaps / max(1, result.duration) - 0.5) > 0.02 }) {
+            return Damage(
+                text: "The sound has gaps, and after them it may come too early. Converting again with “Play almost anywhere” may repair that.",
+                details: details
+            )
+        }
+        // MKV does not say in which order pictures are decoded. If FFmpeg guesses wrong, it moves pictures and only gives a warning.
+        // They then follow each other by a tiny step that the clock of an MKV, in thousandths of a second, cannot have.
+        // The step also appears where only the decoding was moved, so the times are then looked at themselves.
+        if
+            copiedVideo, let step = AVURLAsset(url: output).tracks(withMediaType: .video).first?.minFrameDuration,
+            step.isNumeric, step.seconds > 0, step.seconds < Self.tinyStep, try hasMovedPictures(output)
+        {
+            return Damage(
+                text: "Some pictures are shown at the wrong time, so the film may stutter. Converting again with “Play almost anywhere” may repair that.",
+                details: details
+            )
+        }
         return errors.isEmpty ? nil : Damage(text: "The original seems damaged.", details: details)
+    }
+
+    private static let tinyStep = 0.0005
+
+    /// A few pictures at the same time can come from the original and do no harm.
+    private func hasMovedPictures(_ output: URL) throws -> Bool {
+        var times: [Double] = []
+        try readPacketTimes(of: output, format: "mov", streams: "v:0") { _, time, _ in time.map { times.append($0) } }
+        times.sort()
+        return zip(times, times.dropFirst()).filter { $1 - $0 < Self.tinyStep }.count > 5
+    }
+
+    private func readSoundTimes(of media: MediaInfo, in input: URL) throws -> [Int: SoundTimes] {
+        var tracks = Dictionary(uniqueKeysWithValues: media.audio.map { ($0.index, SoundTimes(codec: $0.codec)) })
+        let isComplete = try readPacketTimes(of: input, format: "matroska", streams: "a") { tracks[$0]?.add($1, length: $2) }
+        return isComplete ? tracks : [:]
+    }
+
+    /// Hands over the track, time and length of every packet. False if not all could be read.
+    @discardableResult
+    private func readPacketTimes(of file: URL, format: String, streams: String, _ onPacket: (Int, Double?, Double?) -> Void) throws -> Bool {
+        func seconds(_ field: Substring) -> Double? { Double(field).flatMap { $0.isFinite ? $0 : nil } }
+        let result = try withoutActuallyEscaping(onPacket) { onPacket in
+            try ffprobe.run(
+                ["-v", "error"] + MediaInfo.inputOptions(format: format) + [
+                    "-select_streams", streams, "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0",
+                    "-i", MediaInfo.argument(for: file)
+                ],
+                cancellation: cancellation,
+                onLine: { line in
+                    let fields = line.split(separator: ",")
+                    if fields.count >= 3, let stream = Int(fields[0]) {
+                        onPacket(stream, seconds(fields[1]), seconds(fields[2]).flatMap { $0 > 0 ? $0 : nil })
+                    }
+                }
+            )
+        }
+        guard !cancellation.isCancelled else { throw ConverterError.cancelled }
+        return result.status == 0
     }
 
     private static func time(_ seconds: Double) -> String {
@@ -337,11 +475,12 @@ struct Converter {
 
     /// Moves the finished file into place. Only the file the person agreed to replace is replaced, and never the
     /// original, which a link can lead to under another name. Otherwise the MP4 gets the next free name.
-    private static func move(_ file: URL, for request: ConversionRequest) throws -> URL {
+    /// A damaged film must not take the place of a good file.
+    private static func move(_ file: URL, for request: ConversionRequest, mayReplace: Bool) throws -> URL {
         let destination = request.output
         let folder = destination.deletingLastPathComponent().path
         if
-            let existing = FileIdentity(destination), existing == request.replaceable,
+            mayReplace, let existing = FileIdentity(destination), existing == request.replaceable,
             existing != FileIdentity(request.input, followingLinks: true)
         {
             // rename() swaps the directory entry, so a link at this place is replaced, not followed.

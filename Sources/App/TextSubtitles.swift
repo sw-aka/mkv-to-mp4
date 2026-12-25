@@ -12,8 +12,8 @@ enum TextSubtitles {
     static func extract(
         _ streams: [SubtitleStream], from input: URL, using ffmpeg: Tool, duration: Double, folder: URL,
         progress: @escaping (Double) -> Void, cancellation: CancellationState
-    ) throws -> [Int: URL] {
-        guard !streams.isEmpty else { return [:] }
+    ) throws -> (files: [Int: URL], errors: String) {
+        guard !streams.isEmpty else { return ([:], "") }
         var arguments = ["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
         arguments += MediaInfo.inputOptions(format: "matroska") + ["-i", MediaInfo.argument(for: input)]
         var files: [Int: URL] = [:]
@@ -28,7 +28,8 @@ enum TextSubtitles {
         }
         guard !cancellation.isCancelled else { throw ConverterError.cancelled }
         guard result.status == 0 else { throw Converter.failure(result.errors) }
-        return files
+        // FFmpeg leaves out lines it cannot read and still reports success.
+        return (files, result.errors)
     }
 
     struct Rewritten: Equatable {
@@ -41,6 +42,8 @@ enum TextSubtitles {
     /// Longer texts are cut. No person can read them, and a few would fill the memory when repeated.
     static let maximumTextLength = 2000
     static let maximumLines = 8
+    /// 6 hours. MP4 cannot hold a line that stays longer, and FFmpeg then refuses the whole film.
+    static let maximumDuration = 6 * 3_600_000
     private static let maximumSize = 64 * 1024 * 1024
 
     /// Rewrites the SRT file if lines in it overlap. FFmpeg would end each line when the next one starts.
@@ -75,7 +78,7 @@ enum TextSubtitles {
             if line.cue.start < lastEnd { overlaps = true }
             lastEnd = max(lastEnd, line.cue.end)
         }
-        guard overlaps || hasDrawings else { return Rewritten() }
+        guard overlaps || hasDrawings || ordered.contains(where: { $0.cue.end - $0.cue.start > maximumDuration }) else { return Rewritten() }
         guard !ordered.isEmpty else { return Rewritten(cues: []) }
 
         var result: [Cue] = []
@@ -172,7 +175,7 @@ enum TextSubtitles {
 
     static func srt(_ cues: [Cue]) -> String {
         cues.enumerated().map { index, cue in
-            "\(index + 1)\n\(timestamp(cue.start)) --> \(timestamp(cue.end))\n\(cue.text)\n\n"
+            "\(index + 1)\n\(timestamp(cue.start)) --> \(timestamp(min(cue.end, cue.start + maximumDuration)))\n\(cue.text)\n\n"
         }.joined()
     }
 

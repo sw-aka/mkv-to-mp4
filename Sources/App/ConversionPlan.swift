@@ -13,10 +13,11 @@ struct ConversionPlan {
     let problem: ConverterError?
 
     static let copyableVideo: Set<String> = ["h264", "hevc", "av1", "mpeg4"]
-    static let copyableAudio: Set<String> = ["aac", "mp3", "alac", "ac3", "eac3"]
+    /// Not MP3: Apple's players do not find it in an MP4, so the film would be silent.
+    static let copyableAudio: Set<String> = ["aac", "alac", "ac3", "eac3"]
     /// What MP4 can hold at all, though not every player understands it.
     private static let remuxableVideo = copyableVideo.union(["vp9", "vvc", "mpeg1video", "mpeg2video", "vc1", "mjpeg"])
-    private static let remuxableAudio = copyableAudio.union(["mp2", "flac", "opus", "vorbis", "dts"])
+    private static let remuxableAudio = copyableAudio.union(["mp3", "mp2", "flac", "opus", "vorbis", "dts"])
 
     /// Whether the recommended mode copies this video. Apple's players show no picture for the MPEG-4 of DivX and
     /// Xvid films, which use more than the Simple Profile.

@@ -18,6 +18,8 @@ struct AudioStream {
     let language: String?
     let title: String?
     let isDefault: Bool
+    /// Seconds without sound between the packets. Only known for an MP4.
+    let gaps: Double
 }
 
 struct SubtitleStream {
@@ -99,7 +101,7 @@ extension MediaInfo {
         let result = try ffprobe.run(
             ["-v", "error"] + inputOptions(format: format) + [
                 "-show_entries",
-                "format=start_time,duration:stream=index,codec_type,codec_name,profile,width,height,field_order,channels"
+                "format=start_time,duration:stream=index,codec_type,codec_name,profile,width,height,field_order,channels,sample_rate,duration,nb_frames"
                     + ":stream_disposition:stream_tags=language,title:stream_side_data=dv_profile,dv_bl_signal_compatibility_id:chapter=end_time:chapter_tags=title",
                 "-of", "json",
                 "-i", argument(for: url)
@@ -144,7 +146,7 @@ extension MediaInfo {
             case "audio":
                 audio.append(AudioStream(
                     index: index, codec: codec, channels: stream["channels"] as? Int ?? 2, language: language(in: tags), title: title,
-                    isDefault: (stream["disposition"] as? [String: Any])?["default"] as? Int == 1
+                    isDefault: (stream["disposition"] as? [String: Any])?["default"] as? Int == 1, gaps: gaps(in: stream, codec: codec)
                 ))
             case "subtitle":
                 subtitles.append(SubtitleStream(
@@ -178,6 +180,16 @@ extension MediaInfo {
             video: video, audio: audio, subtitles: subtitles,
             unnamedChapters: chapters.contains(where: endsBeforeStart) ? [] : chapters.indices.filter { tag("title", in: chapters[$0]["tags"] as? [String: Any]) == nil }
         )
+    }
+
+    /// Every packet of these formats holds the same length of sound, so missing ones show in the total.
+    private static func gaps(in stream: [String: Any], codec: String) -> Double {
+        func number(_ key: String) -> Double { (stream[key] as? String).flatMap(Double.init) ?? 0 }
+        let isHighEfficiency = (stream["profile"] as? String ?? "").hasPrefix("HE")
+        let samples: Double = ["ac3", "eac3"].contains(codec) ? 1536 : codec == "alac" ? 4096 : codec == "aac" ? (isHighEfficiency ? 2048 : 1024) : 0
+        let packets = number("nb_frames"), rate = number("sample_rate"), length = number("duration")
+        guard samples > 0, packets > 0, rate > 0, length.isFinite else { return 0 }
+        return max(0, length - packets * samples / rate)
     }
 
     /// MP4 only has room for a three-letter code, but some files say "en" or "en-US".

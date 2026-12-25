@@ -10,13 +10,19 @@ A Mac app for films that will not open in QuickTime Player: drop in an MKV, get 
 It copies the picture where it can, which is about as fast as copying the file and loses no quality. Where it cannot, it converts the
 picture, which takes longer. It tells you which before you start.
 
+Only want to watch? The free players IINA and VLC play MKV files directly. This app is for QuickTime Player, for Apple devices and for
+apps that refuse MKV.
+
 ## Download and install
 
-1. Download the ZIP file from the [latest release](https://github.com/sw-aka/mkv-to-mp4/releases/latest) and open it.
-2. Drag **MKV to MP4** into your Applications folder.
+1. Open the [latest release](https://github.com/sw-aka/mkv-to-mp4/releases/latest). Under **Assets**, click the file that starts with
+   **MKV-to-MP4-** and ends with **.zip**. The files called **Source code** do not contain the app.
+2. Open your Downloads folder. Safari normally unpacks the ZIP by itself; if you see the ZIP file instead of the app, double-click it.
+   Then drag **MKV to MP4** into your Applications folder.
 3. Open it. macOS says **“MKV to MP4” Not Opened**, because the app is not notarized by Apple. Click **Done**, not **Move to Trash**.
 4. Open **System Settings > Privacy & Security**, scroll down to the message about MKV to MP4, click **Open Anyway**.
    Click **Open Anyway** again and enter an administrator password.
+   If the message is not there, open the app once more, click **Done** and look again: it goes away after about an hour.
    On macOS 14 or older, you can instead hold Control, click the app, choose **Open** and then **Open** again.
 
 macOS may ask for steps 3 and 4 again after an update. Nothing else needs to be installed: the video tools are inside the app.
@@ -27,13 +33,13 @@ macOS may ask for steps 3 and 4 again after an update. Nothing else needs to be 
 
 Drop one or more MKV films on the window, or click **Choose Films…**. For each film the app says what will be copied, converted or left
 out. Then click **Convert to MP4**. The MP4 is saved next to the original unless you choose another place. Several films are converted one
-after the other, and the Mac stays awake until they are done.
+after the other, and the Mac stays awake until they are done. Leave a MacBook open: closing the lid can put it to sleep.
 
 ![A film is dropped into the app, converted and shown as finished.](docs/screenshots/convert.gif)
 
 | Result | What it does |
 |---|---|
-| **Keep the quality** | Copies H.264, HEVC, AV1 and MPEG-4 video, and AAC, MP3, ALAC, AC-3 and E-AC-3 audio. Converts anything else to H.264 or AAC, also the MPEG-4 of DivX and Xvid films, which QuickTime Player cannot show. |
+| **Keep the quality** | Copies H.264, HEVC, AV1 and MPEG-4 video, and AAC, ALAC, AC-3 and E-AC-3 audio. Converts anything else to H.264 or AAC, also the MPEG-4 of DivX and Xvid films, which QuickTime Player cannot show. |
 | **Play almost anywhere** | Converts everything to H.264 and AAC. Slower, with a small loss of quality. |
 | **Exact copy** | Copies video and audio as they are. Says so if MP4 cannot hold them. |
 
@@ -49,6 +55,16 @@ positions. Lines shown at the same time are joined, up to eight at once. PGS sub
 pictures. The app reads them as text with macOS text recognition, which can make mistakes; you can turn this off. Tracks in a language macOS
 cannot read are left out. The app tells you when it has to leave out other picture subtitles, such as VobSub.
 
+## If something is not right
+
+- **You see no subtitles.** Many players show them only when you turn them on. In QuickTime Player, choose **View > Subtitles**.
+  Some TVs and players cannot show subtitles inside an MP4. If a track could not be included, the app says so when the MP4 is ready.
+- **A TV or player does not show the film, or plays it without sound.** Convert the MKV again and choose **Play almost anywhere**
+  next to **Result**.
+- **Something else is wrong.** Describe it on the [Issues page](https://github.com/sw-aka/mkv-to-mp4/issues), which needs a free GitHub
+  account. Say which version you have (**MKV to MP4 > About MKV to MP4**) and what the app told you. If there is a **Show Details…** button,
+  click it, then **Copy**, and paste the text. Everybody can read the page, so first remove file and folder names you want to keep private.
+
 ## Your files are safe
 
 - The original is only read, never changed.
@@ -59,6 +75,8 @@ cannot read are left out. The app tells you when it has to leave out other pictu
 ## Privacy
 
 Videos never leave your Mac. The app does not use the internet, and its video tools are built without any network code.
+The MP4 leaves out the location tag that phones and cameras add. A place can still be in the subtitles, in other details such as
+the title or comment, or inside a copied picture.
 **Look for a New Version…** and **Source Code…** open the project's website in your browser.
 
 ## Update and uninstall
