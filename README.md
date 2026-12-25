@@ -2,10 +2,12 @@
 
 A Mac app for films that will not open in QuickTime Player: drop in an MKV, get an MP4. Your MKV is never changed.
 
+<p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/ready-dark.png">
   <img width="480" alt="The app with a film chosen. It says that the picture is copied, which sound and subtitles are included, and where the MP4 will be saved." src="docs/screenshots/ready-light.png">
 </picture>
+</p>
 
 It copies the picture where it can, which is about as fast as copying the file and loses no quality. Where it cannot, it converts the
 picture, which takes longer. It tells you which before you start.
@@ -35,7 +37,9 @@ Drop one or more MKV films on the window, or click **Choose Films…**. For each
 out. Then click **Convert to MP4**. The MP4 is saved next to the original unless you choose another place. Several films are converted one
 after the other, and the Mac stays awake until they are done. Leave a MacBook open: closing the lid can put it to sleep.
 
+<p align="center">
 <img width="480" alt="A film is dropped into the app, converted and shown as finished." src="docs/screenshots/convert.gif">
+</p>
 
 | Result | What it does |
 |---|---|
