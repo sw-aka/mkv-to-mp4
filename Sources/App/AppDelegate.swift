@@ -1,11 +1,13 @@
 import Cocoa
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private let controller = ConverterViewController()
+    let controller = ConverterViewController()
     private var window: NSWindow!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = makeMenu()
+        // Not here: a disk that does not answer would keep the window from opening.
+        DispatchQueue.global(qos: .utility).async { WorkFolders.removeLeftovers() }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -18,12 +20,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.setFrameAutosaveName("Main")
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        NSApp.servicesProvider = self
     }
 
     /// Called before the window exists when the app is started by opening a video.
     func application(_ application: NSApplication, open urls: [URL]) {
         controller.add(urls)
+        // Activating the app leaves a minimized window in the Dock.
+        if let window, window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// "Convert to MP4" in the menu of Finder, as Info.plist says. It only adds the films, so that the window can first say what
+    /// will happen to them.
+    @objc func addFilms(_ pasteboard: NSPasteboard, userData: String, error: AutoreleasingUnsafeMutablePointer<NSString>) {
+        application(NSApp, open: pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? [])
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -39,6 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.addButton(withTitle: "Keep Converting")
         alert.addButton(withTitle: "Stop and Quit")
         guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        // The last film may have been finished while the question was open.
+        guard controller.isConverting else { return .terminateNow }
         controller.stopConversion { NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
@@ -69,8 +82,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
 
+        // The save dialog takes these keys from here, for the name of the film.
         let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
         let windowMenu = NSMenu(title: "Window")

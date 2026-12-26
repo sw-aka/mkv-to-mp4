@@ -77,7 +77,7 @@ final class DiagnosticWindowController: NSWindowController {
 
         copyButton.target = self
         copyButton.action = #selector(copyDetails)
-        copyButton.toolTip = "Copy the complete error details"
+        copyButton.toolTip = "Copy all of this text"
 
         let okButton = NSButton(title: "OK", target: self, action: #selector(closeWindow))
         okButton.keyEquivalent = "\r"

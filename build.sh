@@ -37,6 +37,7 @@ set_value CFBundleDisplayName "$APP_NAME"
 set_value CFBundleShortVersionString "$VERSION"
 set_value CFBundleVersion "$VERSION"
 set_value LSMinimumSystemVersion "$MINIMUM_MACOS"
+set_value NSServices:0:NSPortName "$APP_NAME"
 set_value ProjectRepositoryURL "https://github.com/$REPOSITORY"
 
 cp "$ROOT/LICENSE" "$CONTENTS/Resources/Licenses/LICENSE.txt"

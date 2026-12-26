@@ -19,12 +19,14 @@ final class Film {
     var chosenOutput: URL?
     /// The file at `chosenOutput`, if the person agreed in the save dialog to replace it.
     var replaceable: FileIdentity?
+    /// Its picture subtitles could not be read, and the person went on without them.
+    var picturesFailed = false
     /// Stops the look at the film when it is removed from the window.
     let check = CancellationState()
 
     init(_ url: URL) { self.url = url }
 
-    var name: String { url.lastPathComponent }
+    var name: String { url.nameInFinder }
     var output: URL { chosenOutput ?? Converter.suggestedOutput(for: url) }
 
     func save(in folder: URL) {

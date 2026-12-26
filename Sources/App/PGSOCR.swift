@@ -56,7 +56,7 @@ enum PGSOCR {
         let signature: UInt64?
     }
 
-    private struct Frame {
+    struct Frame {
         let time: Double
         let text: String
     }
@@ -65,22 +65,27 @@ enum PGSOCR {
     private struct UnreadableLanguage: Error {}
 
     /// Writes one SRT file per PGS track with recognizable text into `folder`, and returns them by stream number.
+    /// `tooLarge` are the tracks with more text than anyone could read.
     static func makeSRT(
         streams pgsStreams: [SubtitleStream],
         files: [Int: URL],
-        folder: URL,
+        folder: @autoclosure () -> URL,
+        duration: Double,
+        realDuration: () throws -> Double,
         reader: TextReader,
+        limit: Int = TextSubtitles.maximumSize,
         progress: @escaping (Double) -> Void,
         cancellation: CancellationState
-    ) throws -> [Int: URL] {
+    ) throws -> (files: [Int: URL], tooLarge: Set<Int>) {
         let isCancelled = { cancellation.isCancelled }
+        var tooLarge: Set<Int> = []
         var subtitles: [Int: URL] = [:]
 
         let trackCount = Double(pgsStreams.count)
         for (streamIndex, stream) in pgsStreams.enumerated() {
             guard !isCancelled() else { throw ConverterError.cancelled }
             guard let file = files[stream.index] else { continue }
-            let data = try Data(contentsOf: file, options: .mappedIfSafe)
+            let data = try Data(contentsOf: folder().appendingPathComponent(file.lastPathComponent), options: .mappedIfSafe)
             guard !data.isEmpty else { continue }
             // The same picture can mean different text in another language, so nothing is shared between tracks.
             var recognized: [UInt64: String] = [:]
@@ -156,14 +161,19 @@ enum PGSOCR {
                 continue
             }
 
-            let cues = makeCues(from: finalFrames)
+            let cues = try TextSubtitles.cut(makeCues(from: finalFrames), after: duration, realDuration: realDuration)
             guard !cues.isEmpty else { continue }
-            let url = folder.appendingPathComponent("read-\(stream.index).srt")
+            // A small track can show the same pictures millions of times.
+            guard cues.reduce(0, { $0 + $1.text.utf8.count + 40 }) < limit else {
+                tooLarge.insert(stream.index)
+                continue
+            }
+            let url = folder().appendingPathComponent("read-\(stream.index).srt")
             try Data(TextSubtitles.srt(cues).utf8).write(to: url, options: .atomic)
             subtitles[stream.index] = url
         }
         progress(1)
-        return subtitles
+        return (subtitles, tooLarge)
     }
 
     // Asking takes a moment, and the window asks often.
@@ -266,11 +276,10 @@ enum PGSOCR {
                     objectBytes += rle.count
                     objectOrder.removeAll { $0 == objectID }
                     objectOrder.append(objectID)
-                } else if var object = objects[objectID] {
-                    let additional = segment.count - rleStart
-                    object.rle.append(contentsOf: segment[rleStart..<segment.count])
-                    objects[objectID] = object
-                    objectBytes += additional
+                } else if objects[objectID] != nil {
+                    // In place: a copy of the whole picture for every few bytes could take hours.
+                    objects[objectID]?.rle.append(contentsOf: segment[rleStart..<segment.count])
+                    objectBytes += segment.count - rleStart
                 }
                 while objectBytes > maximumObjectBytes, objectOrder.count > 1 {
                     let victim = objectOrder.removeFirst()
@@ -461,11 +470,12 @@ enum PGSOCR {
         request.usesLanguageCorrection = true
         if !languages.isEmpty { request.recognitionLanguages = languages }
         try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-        return (request.results ?? [])
+        let text = (request.results ?? [])
             .sorted { $0.boundingBox.minY > $1.boundingBox.minY }
             .compactMap { $0.topCandidates(1).first?.string }
             .joined(separator: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return TextSubtitles.literal(String(text.unicodeScalars.prefix(TextSubtitles.maximumTextLength)))
     }
 
     /// Hands over each run of equal pixels. Runs are cut off at the picture's edge: a few hostile bytes can
@@ -512,10 +522,12 @@ enum PGSOCR {
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
-    private static func makeCues(from frames: [Frame]) -> [TextSubtitles.Cue] {
+    static func makeCues(from frames: [Frame]) -> [TextSubtitles.Cue] {
         var cues: [TextSubtitles.Cue] = []
         for (index, frame) in frames.enumerated() where !frame.text.isEmpty {
             let start = Int(frame.time * 1000)
+            // Pictures from before the start of a cut film all come at zero. Only the last of them is still shown then.
+            if start == 0, index + 1 < frames.count, frames[index + 1].time == 0 { continue }
             let next = index + 1 < frames.count ? Int(frames[index + 1].time * 1000) : start + 5000
             let end = max(start + 250, next)
             if let last = cues.last, last.text == frame.text, start <= last.end + 200 {

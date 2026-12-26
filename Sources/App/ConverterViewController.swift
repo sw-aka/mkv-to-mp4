@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import UserNotifications
 
 /// The window. It shows one film in full, or several as a list, and converts them one after the other.
-final class ConverterViewController: NSViewController, NSMenuItemValidation {
+final class ConverterViewController: NSViewController, NSMenuItemValidation, NSMenuDelegate {
     private(set) var films: [Film] = []
     private var mode = ConversionMode.automatic
     private var readsPictures = true
@@ -12,24 +12,30 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
     // The running conversion.
     private var current: Film?
-    private var cancellation: CancellationState?
+    var cancellation: CancellationState?
     private var activity: NSObjectProtocol?
     private var stage = ""
     /// The same with the progress, as the list shows it.
     private var stageText = ""
     private var stageStart = Date()
     private var conversionStart = Date()
-    /// The part of the bar that reading the subtitles takes.
+    /// The parts of the bar that end with the check of the sound, and with the reading of the subtitles.
+    private var soundShare = 0.0
     private var readingShare = 0.0
+    private var stageShare = 0.0...1.0
     private var isReading = false
     private var shownRemaining = Date.distantPast
     private var onStopped: (() -> Void)?
     private var stopQuestion: NSAlert?
+    private var menuFilm: Film?
 
     private let column = NSStackView()
     private let table = NSTableView()
     private let list = NSScrollView()
     private let bar = NSProgressIndicator()
+    /// While there is no number to show. One bar for both would jump back and forth: on macOS 27 the change to a number is
+    /// animated, and starts again with every new number.
+    private let busyBar = NSProgressIndicator()
     private let stageLabel = NSTextField(labelWithString: "")
     private let remainingLabel = NSTextField(labelWithString: "")
     private let modePopup = NSPopUpButton()
@@ -41,6 +47,10 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     private var detailWindows: [DiagnosticWindowController] = []
     /// Said once under the films, for example that a file was skipped.
     private var message: String?
+    /// How many searches through folders are still running.
+    private var searches = 0
+    /// Films that were converted, and where their MP4s went. Also of those that have left the list.
+    private var made: [URL: URL] = [:]
 
     private static let modes: [(ConversionMode, String, String)] = [
         (.automatic, "Keep the quality (recommended)", "Copies what it can and converts the rest."),
@@ -63,7 +73,8 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         column.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(column)
         let fill = column.widthAnchor.constraint(equalTo: root.widthAnchor, constant: -40)
-        fill.priority = .defaultHigh
+        // Weaker than the size of the window, which could not get wider otherwise.
+        fill.priority = .init(490)
         NSLayoutConstraint.activate([
             root.widthAnchor.constraint(greaterThanOrEqualToConstant: 480),
             root.heightAnchor.constraint(greaterThanOrEqualToConstant: 380),
@@ -91,10 +102,14 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         notifyCheckbox.action = #selector(notifyChanged)
         notifyCheckbox.state = UserDefaults.standard.bool(forKey: "Notify") ? .on : .off
 
-        bar.style = .bar
+        for bar in [bar, busyBar] {
+            bar.style = .bar
+            bar.setAccessibilityLabel("Conversion progress")
+        }
+        bar.isIndeterminate = false
         bar.minValue = 0
         bar.maxValue = 1
-        bar.setAccessibilityLabel("Conversion progress")
+        busyBar.isHidden = true
         stageLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
         remainingLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         remainingLabel.textColor = .secondaryLabelColor
@@ -108,6 +123,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         table.allowsMultipleSelection = true
         table.setAccessibilityLabel("Films")
         table.menu = NSMenu()
+        table.menu?.delegate = self
         table.menu?.addItem(withTitle: "Remove From List", action: #selector(removeSelected(_:)), keyEquivalent: "").target = self
         list.documentView = table
         list.hasVerticalScroller = true
@@ -133,8 +149,10 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
         if films.isEmpty {
             mainButton = renderEmpty()
+            table.deselectAll(nil)
         } else if films.count == 1 {
             mainButton = render(films[0])
+            table.deselectAll(nil)
         } else {
             mainButton = renderList()
         }
@@ -149,15 +167,17 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         let symbol = NSImageView(image: NSImage(systemSymbolName: "film", accessibilityDescription: nil) ?? NSImage())
         symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 40, weight: .light)
         symbol.contentTintColor = .secondaryLabelColor
-        symbol.setAccessibilityElement(false)
+        symbol.cell?.setAccessibilityElement(false)
         let title = label("Drop MKV films here", size: 17, weight: .semibold)
         let text = label("You get an MP4 of each film. The MKV stays as it is.")
         let button = button("Choose Films…", #selector(chooseFilms), isDefault: true)
         let promise = label("Everything happens on this Mac. Nothing is uploaded.", size: 11, color: .secondaryLabelColor)
         let stack = NSStackView(views: [symbol, title, text, button, promise])
         var warning: NSView?
-        if let message {
-            let row = remarkRow(Remark(kind: .warning, text: message), font: .systemFont(ofSize: 13), wraps: false)
+        if let notice {
+            let row = remarkRow(Remark(kind: message == nil ? .plain : .warning, text: notice), font: .systemFont(ofSize: 13))
+            // A short sentence stays in the middle, a long one gets more lines. Fits the smallest window.
+            (row.arrangedSubviews.last as? NSTextField)?.preferredMaxLayoutWidth = 400
             stack.insertArrangedSubview(row, at: 3)
             warning = row
         }
@@ -194,11 +214,12 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         var mainButton: NSButton?
         switch film.phase {
         case .checking:
-            add(Remark(kind: .plain, text: "Checking this film…"))
+            add(Remark(kind: .plain, text: FilmText.checking(film.url)))
+            addNotice()
             column.addArrangedSubview(spacer())
             mainButton = addButtons([button("Convert to MP4", #selector(startConversion), isDefault: true, isEnabled: false)])
         case .ready:
-            let plan = film.media.map { ConversionPlan($0, mode: mode, readsPictures: readsPictures) }
+            let plan = film.media.map { ConversionPlan($0, mode: mode, readsPictures: reads(film)) }
             addPlan(for: film)
             addOptions(showsPictures: film.media?.subtitles.contains(where: \.isPGS) == true)
             addSaveRow(for: film)
@@ -211,8 +232,9 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         case .finished(let summary, let notes):
             addHeadline(notes.isEmpty ? .good : .warning, FilmText.ready(notes))
             let folder = FileManager.default.displayName(atPath: summary.output.deletingLastPathComponent().path)
-            column.addArrangedSubview(wrapped("Saved as “\(summary.output.lastPathComponent)” in “\(folder)”. Your MKV was not changed."))
+            column.addArrangedSubview(wrapped("Saved as “\(summary.output.nameInFinder)” in “\(folder)”. Your MKV was not changed."))
             for note in notes { column.addArrangedSubview(wrapped(note)) }
+            addNotice()
             column.addArrangedSubview(spacer())
             var buttons = [button("Convert Another…", #selector(chooseFilms)), button("Show in Finder", #selector(revealOutput), isDefault: true)]
             if summary.damage?.details.isEmpty == false { buttons.insert(button("Show Details…", #selector(showDetails)), at: 0) }
@@ -226,18 +248,28 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
                 column.setCustomSpacing(20, after: text)
                 addOptions(showsPictures: media.subtitles.contains(where: \.isPGS))
             }
+            addNotice()
             column.addArrangedSubview(spacer())
             var buttons: [NSButton] = problem.details == nil ? [] : [button("Show Details…", #selector(showDetails))]
             switch problem.remedy {
             case .none: break
             case .chooseAnother: buttons.append(button("Choose Another…", #selector(chooseFilms), isDefault: true))
-            case .saveElsewhere: buttons.append(button("Save Somewhere Else…", #selector(chooseOutput), isDefault: true))
+            case .saveElsewhere:
+                if problem.canMakeSpace { buttons.append(button("Try Again", #selector(tryAgain))) }
+                buttons.append(button("Save Somewhere Else…", #selector(chooseOutput), isDefault: true))
             case .skipPictures: buttons.append(button("Convert Without Them", #selector(convertWithoutPictures), isDefault: true))
             case .tryAgain: buttons.append(button("Try Again", #selector(tryAgain), isDefault: true))
             }
             mainButton = addButtons(buttons)
         case .cancelled:
             add(Remark(kind: .plain, text: "Conversion cancelled. The unfinished MP4 was removed."))
+            addNotice()
+            // Often it was stopped because it takes too long this way.
+            if let media = film.media {
+                if let last = column.arrangedSubviews.last { column.setCustomSpacing(20, after: last) }
+                addOptions(showsPictures: media.subtitles.contains(where: \.isPGS))
+                addSaveRow(for: film)
+            }
             column.addArrangedSubview(spacer())
             mainButton = addButtons([button("Try Again", #selector(tryAgain), isDefault: true)])
         }
@@ -246,14 +278,14 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
     private func addPlan(for film: Film) {
         guard let media = film.media else { return }
-        for remark in FilmText.plan(ConversionPlan(media, mode: mode, readsPictures: readsPictures), for: media) { add(remark) }
-        if let message { column.addArrangedSubview(wrapped(message)) }
+        for remark in plan(for: film, media) { add(remark) }
+        addNotice()
         if let last = column.arrangedSubviews.last { column.setCustomSpacing(20, after: last) }
     }
 
     private func addSaveRow(for film: Film) {
         let output = film.output
-        let name = label(output.lastPathComponent)
+        let name = label(output.nameInFinder)
         name.lineBreakMode = .byTruncatingMiddle
         name.toolTip = output.path
         let folder = label("in \(FileManager.default.displayName(atPath: output.deletingLastPathComponent().path))", size: 11, color: .secondaryLabelColor)
@@ -282,10 +314,13 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
         column.addArrangedSubview(list)
         list.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        // Loading the rows again drops the selection.
+        let selected = table.selectedRowIndexes.filteredIndexSet { $0 < films.count }
         table.reloadData()
+        table.selectRowIndexes(selected, byExtendingSelection: false)
         column.setCustomSpacing(14, after: list)
 
-        if let message { column.addArrangedSubview(wrapped(message)) }
+        addNotice()
         if isConverting { return addProgress() }
         let open = films.filter { canConvert($0) }.count
         let show = done > 0 ? [button("Show in Finder", #selector(revealOutput))] : []
@@ -307,7 +342,9 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
     private var savePlaces: String {
         let open = films.filter { !$0.isDone || $0.isOpen }
-        let elsewhere = open.compactMap(\.chosenOutput)
+        let elsewhere = open.compactMap { film in
+            film.chosenOutput.flatMap { $0.deletingLastPathComponent().path == film.url.deletingLastPathComponent().path ? nil : $0 }
+        }
         if let folder, elsewhere.count == open.count, elsewhere.allSatisfy({ $0.deletingLastPathComponent() == folder }) {
             return "Each MP4 is saved in “\(FileManager.default.displayName(atPath: folder.path))”."
         }
@@ -315,39 +352,56 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         case 0: return "Each MP4 is saved next to its original."
         case 1:
             let folder = FileManager.default.displayName(atPath: elsewhere[0].deletingLastPathComponent().path)
-            return "Each MP4 is saved next to its original, except “\(elsewhere[0].lastPathComponent)”, which goes in “\(folder)”."
+            return "Each MP4 is saved next to its original, except “\(elsewhere[0].nameInFinder)”, which goes in “\(folder)”."
         default: return "Each MP4 is saved next to its original, except \(elsewhere.count) for which you chose another place."
         }
     }
 
+    /// Not for a film whose picture subtitles could not be read, if the person went on without them.
+    private func reads(_ film: Film) -> Bool { readsPictures && !film.picturesFailed }
+
+    private func plan(for film: Film, _ media: MediaInfo) -> [Remark] {
+        FilmText.plan(ConversionPlan(media, mode: mode, readsPictures: reads(film)), for: media, picturesFailed: film.picturesFailed)
+    }
+
     private func canConvert(_ film: Film) -> Bool {
         guard film.isOpen, let media = film.media else { return false }
-        return ConversionPlan(media, mode: mode, readsPictures: readsPictures).problem == nil
+        return ConversionPlan(media, mode: mode, readsPictures: reads(film)).problem == nil
     }
 
     private func status(of film: Film) -> Remark {
         switch film.phase {
-        case .checking: return Remark(kind: .plain, text: "Checking…")
+        case .checking: return Remark(kind: .plain, text: FilmText.checking(film.url, inList: true))
         case .ready:
             guard let media = film.media else { return Remark(kind: .plain, text: "") }
-            let remarks = FilmText.plan(ConversionPlan(media, mode: mode, readsPictures: readsPictures), for: media)
+            let remarks = plan(for: film, media)
             return remarks.first { $0.kind == .bad } ?? remarks.first { $0.kind == .warning } ?? remarks[0]
         case .waiting: return Remark(kind: .plain, text: "Waiting")
         case .converting: return Remark(kind: .plain, text: stageText)
         case .finished(let summary, let notes):
             return notes.first.map { Remark(kind: .warning, text: "Finished, with a note: \($0)") }
-                ?? Remark(kind: .good, text: "Finished: \(summary.output.lastPathComponent)")
-        case .failed(let problem): return Remark(kind: .bad, text: "Not converted: \(problem.text)")
-        case .cancelled: return Remark(kind: .plain, text: "Cancelled")
+                ?? Remark(kind: .good, text: "Finished: \(summary.output.nameInFinder)")
+        case .failed(let problem): return Remark(kind: .bad, text: FilmText.notConverted(problem, picturesFailed: film.picturesFailed))
+        case .cancelled: return Remark(kind: .plain, text: film.picturesFailed ? "Cancelled. \(FilmText.withoutPictures)" : "Cancelled")
         }
     }
 
     // MARK: Parts of the window
 
+    /// What there is to say about the films that were added last.
+    private var notice: String? { message ?? (searches > 0 ? FilmText.searching : nil) }
+
+    private func addNotice() {
+        if let notice { column.addArrangedSubview(wrapped(notice)) }
+    }
+
     private func addOptions(showsPictures: Bool) {
         modePopup.selectItem(withTag: mode.rawValue)
         modeHint.stringValue = Self.modes.first { $0.0 == mode }?.2 ?? ""
-        picturesCheckbox.state = readsPictures ? .on : .off
+        // A dash in a list: some films go without, because reading failed.
+        let asks = films.filter { !$0.isDone || $0.isOpen }.map(reads)
+        picturesCheckbox.allowsMixedState = asks.contains(true) && asks.contains(false)
+        picturesCheckbox.state = picturesCheckbox.allowsMixedState ? .mixed : (asks.first ?? readsPictures) ? .on : .off
         let choices = NSStackView(views: showsPictures ? [modePopup, modeHint, picturesCheckbox] : [modePopup, modeHint])
         choices.orientation = .vertical
         choices.alignment = .leading
@@ -358,8 +412,10 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     }
 
     private func addProgress() -> NSButton {
-        column.addArrangedSubview(bar)
-        bar.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        for bar in [busyBar, bar] {
+            column.addArrangedSubview(bar)
+            bar.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
+        }
         column.addArrangedSubview(stageLabel)
         column.addArrangedSubview(remainingLabel)
         stageLabel.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
@@ -405,7 +461,8 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
             let view = NSImageView(image: image)
             view.contentTintColor = color
             view.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: font.pointSize, weight: .regular)
-            view.setAccessibilityElement(false)
+            // The cell is what VoiceOver finds. It would read "selected, image" before each sentence.
+            view.cell?.setAccessibilityElement(false)
             view.setContentHuggingPriority(.required, for: .horizontal)
             view.setContentCompressionResistancePriority(.required, for: .horizontal)
             row.insertArrangedSubview(view, at: 0)
@@ -474,51 +531,93 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
     @objc func chooseFilms() {
         let panel = NSOpenPanel()
-        panel.message = "Choose MKV films"
+        panel.message = "Choose MKV films, or a folder with films in it"
         panel.prompt = "Choose"
         if let mkv = UTType(filenameExtension: "mkv") { panel.allowedContentTypes = [mkv] }
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        // After the types: setting those can change it.
+        panel.canChooseDirectories = true
+        // "Change…" for a single film means another one, not one more. Decided now, because a conversion can end while the dialog is open.
+        let old = films.count == 1 && !isConverting ? films[0] : nil
         guard panel.runModal() == .OK else { return }
-        // "Change…" for a single film means another one, not one more.
-        if films.count == 1, !isConverting { remove(films) }
-        add(panel.urls)
+        add(panel.urls, insteadOf: old)
     }
 
-    func add(_ urls: [URL]) {
+    /// Adds films, and the films in folders. If there are any, they take the place of `old`.
+    func add(_ urls: [URL], insteadOf old: Film? = nil) {
         guard !urls.isEmpty else { return }
         _ = view // makes sure the controls exist
-        let chosen = urls.filter(FileDropView.isFilm)
-        let skipped = urls.count - chosen.count
-        if chosen.isEmpty {
-            message = "Only MKV films can be converted."
-        } else {
-            message = skipped == 0 ? nil : "\(skipped == 1 ? "1 file was" : "\(skipped) files were") skipped, because only MKV films can be converted."
-            // Films that are finished make room for new ones.
-            if !isConverting { remove(films.filter { $0.isDone && !$0.canTryAgain }) }
+        guard urls.contains(where: FilmSearch.isFolder) else { return add(FilmSearch(urls), insteadOf: old) }
+        // Away from the window: a network disk can be slow, and macOS may ask first whether the app may look into the folder.
+        message = nil
+        searches += 1
+        remember(films)
+        let made = self.made
+        DispatchQueue.global(qos: .userInitiated).async {
+            let search = FilmSearch(urls, made: made)
+            DispatchQueue.main.async {
+                self.searches -= 1
+                self.add(search, insteadOf: old)
+            }
         }
-        for url in chosen where !films.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL && !$0.isDone }) {
-            let film = Film(url)
-            if let folder { film.save(in: folder) }
-            films.append(film)
+        // Most folders are read before anybody could see that the app is looking.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { if self.searches > 0 { self.render() } }
+    }
+
+    private func add(_ search: FilmSearch, insteadOf old: Film?) {
+        // Films that are finished make room for new ones.
+        if !search.films.isEmpty, !isConverting { remove(films.filter { $0 === old || ($0.isDone && !$0.canTryAgain) }) }
+        var known = Dictionary(films.filter { !$0.isDone || $0.canTryAgain }.map { ($0.url.standardizedFileURL, $0) }, uniquingKeysWith: { first, _ in first })
+        var search = search
+        search.forget(Set(known.keys))
+        message = FilmText.leftOut(search)
+        for url in search.films {
+            // A film that is here already is not added again, but one that can be tried again gets another look.
+            let place = url.standardizedFileURL, earlier = known[place]
+            if let earlier, !earlier.isDone { continue }
+            let film = earlier ?? Film(url)
+            if earlier == nil {
+                if let folder { film.save(in: folder) }
+                films.append(film)
+                known[place] = film
+            }
+            film.phase = .checking
             if isConverting { film.phase = .waiting } else { check(film) }
         }
         if let message { announce(message, .medium) }
         render()
     }
 
+    /// So that a folder that is dropped again does not bring these films back.
+    private func remember(_ films: [Film]) {
+        for film in films { if let summary = film.summary { made[film.url.standardizedFileURL] = summary.output } }
+    }
+
     private func remove(_ removed: [Film]) {
         for film in removed { film.check.cancel() }
+        remember(removed)
+        // The selection belongs to the films, not to the rows, which move up.
+        let selected = table.selectedRowIndexes.filter { $0 < films.count }.map { films[$0] }
         films.removeAll { film in removed.contains { $0 === film } }
+        table.selectRowIndexes(IndexSet(films.indices.filter { row in selected.contains { $0 === films[row] } }), byExtendingSelection: false)
         if films.isEmpty { folder = nil }
     }
 
+    func menuWillOpen(_ menu: NSMenu) { menuFilm = films.indices.contains(table.clickedRow) ? films[table.clickedRow] : nil }
+
     @objc private func removeSelected(_ sender: Any?) {
         var rows = table.selectedRowIndexes
-        if sender is NSMenuItem, table.clickedRow >= 0, !rows.contains(table.clickedRow) { rows = [table.clickedRow] }
+        // The list may have been drawn again while the menu was open, so the film counts, not the clicked row.
+        if sender is NSMenuItem, let menuFilm {
+            guard let row = films.firstIndex(where: { $0 === menuFilm }) else { return }
+            if !rows.contains(row) { rows = [row] }
+        }
         remove(rows.filter { $0 < films.count }.map { films[$0] }.filter { $0 !== current })
-        // So that the next Delete or arrow key goes on from here.
-        if let first = rows.first, !films.isEmpty { table.selectRowIndexes([min(first, films.count - 1)], byExtendingSelection: false) }
+        // So that the next Delete or arrow key goes on from here, unless other films are still selected.
+        if table.selectedRowIndexes.isEmpty, let first = rows.first, !films.isEmpty {
+            table.selectRowIndexes([min(first, films.count - 1)], byExtendingSelection: false)
+        }
+        if films.isEmpty { message = nil }
         render()
     }
 
@@ -537,6 +636,10 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
                 case .failure(let error):
                     film.phase = .failed(FilmText.problem(error))
                 }
+                // Until the last one is checked only its row changes. The rest stays as it is, for example an open menu.
+                if self.films.contains(where: \.isChecking), let row = self.films.firstIndex(where: { $0 === film }) {
+                    return self.table.reloadData(forRowIndexes: [row], columnIndexes: [0])
+                }
                 self.render()
                 if !self.films.contains(where: \.isChecking) { self.announceReady() }
             }
@@ -547,7 +650,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         if films.count == 1, case .failed(let problem) = films[0].phase {
             announce("This film cannot be converted. \(problem.text)", .high)
         } else if films.count == 1, let media = films[0].media {
-            announce(FilmText.plan(ConversionPlan(media, mode: mode, readsPictures: readsPictures), for: media).map(\.text).joined(separator: ". "), .medium)
+            announce(FilmText.spoken(plan(for: films[0], media)), .medium)
         } else {
             announce(FilmText.ready(films.filter(canConvert).count, of: films.count) + " to convert", .medium)
         }
@@ -559,7 +662,15 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     }
 
     @objc private func picturesChanged() {
-        readsPictures = picturesCheckbox.state == .on
+        // A click on the dash turns it on for all films. The next state would be "off" on some versions of macOS.
+        readsPictures = picturesCheckbox.allowsMixedState || picturesCheckbox.state == .on
+        for film in films {
+            if readsPictures {
+                film.picturesFailed = false
+            } else if case .failed(let problem) = film.phase, problem.remedy == .skipPictures {
+                film.picturesFailed = true
+            }
+        }
         render()
     }
 
@@ -570,7 +681,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         panel.allowedContentTypes = [.mpeg4Movie]
         panel.canCreateDirectories = true
         panel.directoryURL = film.output.deletingLastPathComponent()
-        panel.nameFieldStringValue = film.output.lastPathComponent
+        panel.nameFieldStringValue = film.output.nameInFinder
         guard panel.runModal() == .OK, let selected = panel.url else { return }
         let output = selected.pathExtension.lowercased() == "mp4" ? selected : selected.appendingPathExtension("mp4")
         film.chosenOutput = output
@@ -616,7 +727,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     }
 
     @objc private func convertWithoutPictures() {
-        readsPictures = false
+        films.first?.picturesFailed = true
         tryAgain()
     }
 
@@ -634,7 +745,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         let request = ConversionRequest(
             input: film.url,
             output: film.replaceable != nil ? wanted : Converter.suggestedOutput(for: wanted),
-            replaceable: film.replaceable, mode: mode, readImageSubtitles: readsPictures
+            replaceable: film.replaceable, mode: mode, readImageSubtitles: reads(film)
         )
         let cancellation = CancellationState()
         self.cancellation = cancellation
@@ -664,7 +775,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         cancellation = nil
         switch result {
         case .success(let summary):
-            film.phase = .finished(summary, notes: FilmText.notes(about: summary, readsPictures: readsPictures))
+            film.phase = .finished(summary, notes: FilmText.notes(about: summary, readsPictures: readsPictures, picturesFailed: film.picturesFailed))
             // Another conversion of it gets a free name again.
             film.replaceable = nil
         case .failure where wasCancelled: film.phase = film.media == nil ? .checking : .cancelled
@@ -704,10 +815,13 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     // MARK: Progress
 
     private func setReadingShare(for media: MediaInfo) {
-        let plan = ConversionPlan(media, mode: mode, readsPictures: readsPictures)
-        if plan.textSubtitles.isEmpty, plan.pictureSubtitles.isEmpty { readingShare = 0 } else if !plan.copiesVideo { readingShare = 0.1 } else {
-            readingShare = plan.pictureSubtitles.isEmpty ? 0.4 : 0.7
+        let plan = ConversionPlan(media, mode: mode, readsPictures: current.map(reads) ?? readsPictures)
+        let subtitles: Double
+        if plan.textSubtitles.isEmpty, plan.pictureSubtitles.isEmpty { subtitles = 0 } else if !plan.copiesVideo { subtitles = 0.1 } else {
+            subtitles = plan.pictureSubtitles.isEmpty ? 0.4 : 0.7
         }
+        soundShare = !plan.copiesAudio.contains(false) ? 0 : plan.copiesVideo ? 0.2 : 0.05
+        readingShare = soundShare + subtitles * (1 - soundShare)
     }
 
     private func show(_ stage: ConversionStage) {
@@ -715,23 +829,25 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         isReading = false
         var isBusy = true
         switch stage {
-        case .inspecting: self.stage = "Checking the film"; readingShare = 0; dock.show(0)
-        case .readingSubtitles: self.stage = "Reading subtitles"; isReading = true; isBusy = false
-        case .converting(let text): self.stage = text; isBusy = false
+        case .inspecting: self.stage = "Checking the film"; soundShare = 0; readingShare = 0; dock.show(0)
+        case .checkingSound: self.stage = "Checking the sound"; stageShare = 0...soundShare; isReading = true; isBusy = false
+        case .readingSubtitles: self.stage = "Reading subtitles"; stageShare = soundShare...readingShare; isReading = true; isBusy = false
+        case .converting(let text): self.stage = text; stageShare = readingShare...1; isBusy = false
         case .finishing: self.stage = "Finishing the MP4"
         }
         stageStart = Date()
         shownRemaining = .distantPast
         remainingLabel.stringValue = " "
         setStage(self.stage + "…")
-        bar.setAccessibilityValueDescription(self.stage)
-        bar.isIndeterminate = isBusy || current?.media?.duration == 0
-        if bar.isIndeterminate { bar.startAnimation(nil) } else { bar.stopAnimation(nil); bar.doubleValue = isReading ? 0 : readingShare }
+        for bar in [bar, busyBar] { bar.setAccessibilityValueDescription(self.stage) }
+        bar.isHidden = isBusy || current?.media?.duration == 0
+        busyBar.isHidden = !bar.isHidden
+        if bar.isHidden { busyBar.startAnimation(nil) } else { busyBar.stopAnimation(nil); bar.doubleValue = stageShare.lowerBound }
     }
 
     private func show(progress: Double) {
-        guard isConverting, cancellation?.isCancelled == false, !bar.isIndeterminate else { return }
-        let value = isReading ? progress * readingShare : readingShare + progress * (1 - readingShare)
+        guard isConverting, cancellation?.isCancelled == false, !bar.isHidden else { return }
+        let value = stageShare.lowerBound + progress * (stageShare.upperBound - stageShare.lowerBound)
         bar.doubleValue = value
         dock.show(value)
         setStage("\(stage), \(NumberFormatter.localizedString(from: NSNumber(value: value), number: .percent))")
@@ -776,7 +892,9 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
     /// Stops the running conversion and calls back once its unfinished files are gone.
     func stopConversion(then done: @escaping () -> Void) {
         guard let cancellation else { return done() }
-        onStopped = done
+        // Quitting waits for its own answer, even if the conversion is stopped twice.
+        let earlier = onStopped
+        onStopped = { earlier?(); done() }
         cancellation.cancel()
         render()
         setStage("Cancelling…")
@@ -796,7 +914,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
         let text: String
         switch film.phase {
         case .finished(let summary, let notes): text = (notes + [summary.damage?.details ?? ""]).joined(separator: "\n\n")
-        case .failed(let problem): text = "\(problem.text)\n\n\(problem.details ?? "")"
+        case .failed(let problem): text = "\(films.count == 1 ? problem.text : FilmText.inList(problem, picturesFailed: film.picturesFailed))\n\n\(problem.details ?? "")"
         default: return
         }
         let details = DiagnosticWindowController(title: film.name, message: text.trimmingCharacters(in: .whitespacesAndNewlines), parentWindow: view.window)
@@ -839,7 +957,7 @@ final class ConverterViewController: NSViewController, NSMenuItemValidation {
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(chooseOutput): return films.count == 1 && !isConverting && films[0].media != nil && !films[0].isDone
+        case #selector(chooseOutput): return films.count == 1 && !isConverting && films[0].isOpen
         case #selector(startConversion): return !isConverting && films.contains(where: canConvert) && !films.contains(where: \.isChecking)
         case #selector(cancelConversion): return cancellation?.isCancelled == false
         case #selector(revealOutput): return films.contains { $0.summary != nil }

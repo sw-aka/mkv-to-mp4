@@ -1,6 +1,6 @@
 import Cocoa
 
-/// The window's content. Films can be dropped anywhere on it.
+/// The window's content. Films and folders can be dropped anywhere on it.
 final class FileDropView: NSView {
     var onDrop: (([URL]) -> Void)?
     private let highlight = DropHighlight()
@@ -17,7 +17,7 @@ final class FileDropView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard files(from: sender).contains(where: Self.isFilm) else { return [] }
+        guard areWelcome(files(from: sender)) else { return [] }
         // On top of everything that was added since.
         addSubview(highlight)
         highlight.isHidden = false
@@ -29,14 +29,15 @@ final class FileDropView: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let files = files(from: sender)
-        guard files.contains(where: Self.isFilm) else { return false }
+        guard areWelcome(files) else { return false }
+        // Finder is still in front, and the next click should reach the Convert button.
+        NSApp.activate(ignoringOtherApps: true)
         onDrop?(files)
         return true
     }
 
-    static func isFilm(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "mkv" && (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == false
-    }
+    /// A folder is welcome without a look inside, which could take long. If it has no films, the window says so after the drop.
+    private func areWelcome(_ files: [URL]) -> Bool { files.contains { FilmSearch.isFilm($0) || FilmSearch.isFolder($0) } }
 
     private func files(from info: NSDraggingInfo) -> [URL] {
         let options: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]

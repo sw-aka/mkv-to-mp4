@@ -39,6 +39,29 @@ final class CancellationState {
     }
 }
 
+/// Ends a tool if this app crashes or is forced to quit. FFmpeg would otherwise go on for hours, unseen.
+/// A shell waits for a line that never comes. When the app is gone, macOS closes the pipe, and the shell stops the tool.
+private final class Guardian {
+    private let shell = Process()
+    private let pipe = Pipe()
+
+    init(of tool: Process) {
+        shell.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shell.arguments = ["-c", "read line; kill -9 \"$0\"", String(tool.processIdentifier)]
+        shell.environment = [:]
+        shell.standardInput = pipe
+        shell.standardOutput = FileHandle.nullDevice
+        shell.standardError = FileHandle.nullDevice
+        // The tool can do its work without a guardian.
+        try? shell.run()
+    }
+
+    /// Call this once the tool has ended: its number may belong to another program later.
+    func dismiss() {
+        if shell.isRunning { kill(shell.processIdentifier, SIGKILL) }
+    }
+}
+
 /// Runs one of the bundled command line tools.
 struct Tool {
     struct Result {
@@ -77,7 +100,11 @@ struct Tool {
 
         try process.run()
         cancellation.started(process)
-        defer { cancellation.finished() }
+        let guardian = Guardian(of: process)
+        defer {
+            guardian.dismiss()
+            cancellation.finished()
+        }
 
         // Both pipes are read at the same time; a full pipe would stop the tool.
         var errorTail = Data()
