@@ -43,7 +43,7 @@ From Finder, you can hold Control, click a film or a folder and choose **Convert
 app with your films in it, or adds them if it is already open.
 
 <p align="center">
-<img width="480" alt="A film is dropped into the app, converted and shown as finished." src="docs/screenshots/convert.gif">
+<img width="480" alt="A film is dropped into the app, converted and shown as finished." src="docs/screenshots/convert.webp">
 </p>
 
 | Result | What it does |
